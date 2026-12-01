@@ -1,5 +1,5 @@
-[tool.rust]
-language = "rust"
+[tools]
+rust = "1.89"
 
 [tasks.build]
 description = "构建"
@@ -13,15 +13,11 @@ run = "cargo check --all-targets"
 description = "lint（clippy 视警告为失败）"
 run = "cargo clippy --all-targets -- -D warnings"
 
-[tasks.fmt]
-description = "格式化"
-run = "cargo fmt"
-
 [tasks.test]
 description = "运行测试"
 run = "cargo test"
 
 [tasks.ci]
 description = "本地跑一遍 CI 的全部检查"
-depends = ["fmt", "lint", "test"]
+depends = ["lint", "test"]
 run = "cargo fmt --check"
