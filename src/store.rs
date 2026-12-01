@@ -1,0 +1,344 @@
+//! 持久化层：sqlx(SQLite) 之上的游标、源消息状态、输出队列、跨窗口状态。
+
+use anyhow::{Context, Result};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Pool, Sqlite};
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pub pool: Pool<Sqlite>,
+}
+
+/// 一条待处理的源消息
+#[derive(Debug, Clone)]
+pub struct SourceRow {
+    #[allow(dead_code)]
+    pub chat_id: i64,
+    pub msg_id: i64,
+    pub msg_date: i64,
+}
+
+/// 一条待发送的输出
+#[derive(Debug, Clone)]
+pub struct OutputRow {
+    pub out_id: i64,
+    #[allow(dead_code)]
+    pub chat_id: i64,
+    #[allow(dead_code)]
+    pub window_key: i64,
+    #[allow(dead_code)]
+    pub seq: i64,
+    pub text: String,
+    pub tag: String,
+    #[allow(dead_code)]
+    pub attempts: i64,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for SourceRow {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        Ok(Self {
+            chat_id: row.try_get("chat_id")?,
+            msg_id: row.try_get("msg_id")?,
+            msg_date: row.try_get("msg_date")?,
+        })
+    }
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for OutputRow {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        Ok(Self {
+            out_id: row.try_get("out_id")?,
+            chat_id: row.try_get("chat_id")?,
+            window_key: row.try_get("window_key")?,
+            seq: row.try_get("seq")?,
+            text: row.try_get("text")?,
+            tag: row.try_get("tag")?,
+            attempts: row.try_get("attempts")?,
+        })
+    }
+}
+
+impl Store {
+    pub async fn open(db_path: &str) -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{db_path}"))?
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1) // 单进程串行写，避免锁竞争
+            .connect_with(opts)
+            .await
+            .context("打开 sqlite 失败")?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    // ── 游标 ──────────────────────────────────────────────
+    pub async fn cursor(&self, chat_id: i64) -> Result<i64> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT last_id FROM cursors WHERE chat_id = ?")
+            .bind(chat_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.0).unwrap_or(0))
+    }
+
+    pub async fn set_cursor(&self, chat_id: i64, msg_id: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO cursors (chat_id, last_id, updated) VALUES (?, ?, ?)
+             ON CONFLICT(chat_id) DO UPDATE SET last_id = excluded.last_id, updated = excluded.updated",
+        )
+        .bind(chat_id).bind(msg_id).bind(now())
+        .execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// 有未处理完的源消息时把游标退回去，否则这些消息再也不会被拉出来。
+    pub async fn rewind_cursor_if_needed(&self, chat_id: i64) -> Result<Option<i64>> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT MIN(msg_id) FROM sources WHERE chat_id = ? AND state = 'new'")
+                .bind(chat_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some((lo,)) = row {
+            sqlx::query("UPDATE cursors SET last_id = ? WHERE chat_id = ? AND last_id > ?")
+                .bind(lo - 1)
+                .bind(chat_id)
+                .bind(lo - 1)
+                .execute(&self.pool)
+                .await?;
+            return Ok(Some(lo));
+        }
+        Ok(None)
+    }
+
+    // ── 源消息 ────────────────────────────────────────────
+    pub async fn enqueue_source(&self, chat_id: i64, msg_id: i64, msg_date: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO sources (chat_id, msg_id, msg_date, state, updated)
+             VALUES (?, ?, ?, 'new', ?)",
+        )
+        .bind(chat_id)
+        .bind(msg_id)
+        .bind(msg_date)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn take_new(&self, chat_id: i64, limit: usize) -> Result<Vec<SourceRow>> {
+        let rows = sqlx::query_as::<_, SourceRow>(
+            "SELECT chat_id, msg_id, msg_date FROM sources
+             WHERE chat_id = ? AND state = 'new' ORDER BY msg_id LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn set_source_state(&self, chat_id: i64, ids: &[i64], state: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for id in ids {
+            sqlx::query(
+                "UPDATE sources SET state = ?, updated = ? WHERE chat_id = ? AND msg_id = ?",
+            )
+            .bind(state)
+            .bind(now())
+            .bind(chat_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 转换失败：累加次数，超过上限就停在 failed，否则退回 new 重试。
+    /// 目前 `transform` 是同步流，不会抛错；保留给以后的 async 转换。
+    #[allow(dead_code)]
+    pub async fn bump_failed_sources(
+        &self,
+        chat_id: i64,
+        ids: &[i64],
+        error: &str,
+        max_attempts: u32,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for id in ids {
+            let row: Option<(i64,)> =
+                sqlx::query_as("SELECT attempts FROM sources WHERE chat_id = ? AND msg_id = ?")
+                    .bind(chat_id)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .ok();
+            let attempts = row.map(|r| r.0).unwrap_or(0) + 1;
+            let state = if attempts >= max_attempts as i64 {
+                "failed"
+            } else {
+                "new"
+            };
+            sqlx::query(
+                "UPDATE sources SET state = ?, attempts = ?, last_error = ?, updated = ?
+                 WHERE chat_id = ? AND msg_id = ?",
+            )
+            .bind(state)
+            .bind(attempts)
+            .bind(error)
+            .bind(now())
+            .bind(chat_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 启动时把上次异常退出留下的中间状态退回重做。
+    pub async fn recover(&self) -> Result<u64> {
+        let r =
+            sqlx::query("UPDATE sources SET state = 'new', updated = ? WHERE state = 'processing'")
+                .bind(now())
+                .execute(&self.pool)
+                .await?;
+        Ok(r.rows_affected())
+    }
+
+    // ── 输出 ──────────────────────────────────────────────
+    pub async fn next_seq(&self, chat_id: i64, window_key: i64) -> Result<i64> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT COALESCE(MAX(seq), -1) + 1 FROM outputs WHERE chat_id = ? AND window_key = ?",
+        )
+        .bind(chat_id)
+        .bind(window_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.0).unwrap_or(0))
+    }
+
+    pub async fn add_output(
+        &self,
+        chat_id: i64,
+        window_key: i64,
+        seq: i64,
+        text: &str,
+        tag: &str,
+    ) -> Result<i64> {
+        let r = sqlx::query(
+            "INSERT INTO outputs (chat_id, window_key, seq, text, tag, state, updated)
+             VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+        )
+        .bind(chat_id)
+        .bind(window_key)
+        .bind(seq)
+        .bind(text)
+        .bind(tag)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.last_insert_rowid())
+    }
+
+    pub async fn take_unsent(&self, chat_id: i64, limit: usize) -> Result<Vec<OutputRow>> {
+        let rows = sqlx::query_as::<_, OutputRow>(
+            "SELECT out_id, chat_id, window_key, seq, text, tag, attempts FROM outputs
+             WHERE chat_id = ? AND state = 'pending' ORDER BY window_key, seq LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn mark_sent(&self, out_id: i64, target_msg_id: Option<i64>) -> Result<()> {
+        sqlx::query(
+            "UPDATE outputs SET state = 'sent', target_msg_id = ?, sent_at = ?, updated = ?
+             WHERE out_id = ?",
+        )
+        .bind(target_msg_id)
+        .bind(now())
+        .bind(now())
+        .bind(out_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn bump_failed_output(
+        &self,
+        out_id: i64,
+        error: &str,
+        max_attempts: u32,
+    ) -> Result<&'static str> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT attempts FROM outputs WHERE out_id = ?")
+            .bind(out_id)
+            .fetch_one(&self.pool)
+            .await
+            .ok();
+        let attempts = row.map(|r| r.0).unwrap_or(0) + 1;
+        let state = if attempts >= max_attempts as i64 {
+            "failed"
+        } else {
+            "pending"
+        };
+        sqlx::query(
+            "UPDATE outputs SET state = ?, attempts = ?, last_error = ?, updated = ? WHERE out_id = ?",
+        )
+        .bind(state).bind(attempts).bind(error).bind(now()).bind(out_id)
+        .execute(&self.pool).await?;
+        Ok(state)
+    }
+
+    pub async fn any_unsent(&self, chat_id: i64) -> Result<bool> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM outputs WHERE chat_id = ? AND state = 'pending' LIMIT 1")
+                .bind(chat_id)
+                .fetch_one(&self.pool)
+                .await
+                .ok();
+        Ok(row.is_some())
+    }
+
+    // ── 跨窗口状态 ────────────────────────────────────────
+    pub async fn load_ctx(&self, scope: &str) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM ctx WHERE scope = ?")
+                .bind(scope)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    pub async fn save_ctx(&self, scope: &str, values: &[(String, String)]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for (k, v) in values {
+            sqlx::query(
+                "INSERT INTO ctx (scope, key, value) VALUES (?, ?, ?)
+                 ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(scope)
+            .bind(k)
+            .bind(v)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}

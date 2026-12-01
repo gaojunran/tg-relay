@@ -1,0 +1,20 @@
+source_chat = "@your_source_group"
+target_chat = "@your_source_group"
+db_path = "relay.sqlite3"
+
+# 两个节拍（秒）
+fetch_interval = 300
+send_interval = 0            # 0 = 不限；>0 时跨窗口连续计时
+
+# 拉取与流式切分
+fetch_limit = 1000
+window_size = 20
+max_source_age = 2592000     # 30 天
+backfill = true      # false = 首次启动直接从最新一条开始跟，不补历史
+
+# 单次从库里取多少条待发（内存上限，不是节拍）
+send_batch = 200
+
+# 失败处理
+max_attempts = 5
+flood_wait_cap = 300

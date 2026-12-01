@@ -1,0 +1,183 @@
+mod config;
+mod pacer;
+mod relay;
+mod store;
+mod transform;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use grammers_client::Client;
+use grammers_session::storages::MemorySession;
+use grammers_session::Session;
+use std::sync::Arc;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+use crate::config::Config;
+use crate::relay::Relay;
+
+#[derive(Parser)]
+#[command(name = "tg-relay", about = "Telegram 群消息流式中继")]
+struct Cli {
+    /// 配置文件路径
+    #[arg(short, long, default_value = "relay.toml")]
+    config: String,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 首次登录：交互式输入手机号、验证码、（可选）2FA 密码
+    Login,
+    /// 常驻运行
+    Run,
+    /// 只跑一个生命周期
+    Once,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = Config::load(&cli.config)?;
+    let api_id: i32 = std::env::var("TG_API_ID")?.parse()?;
+
+    // MemorySession + 退出时快照到文件：grammers-session 的 sqlite-storage 会内嵌一份
+    // sqlite3，与 sqlx 的 bundled sqlite3 产生重复符号，链接失败。这里自己存 JSON。
+    let session_path = session_path(&cfg);
+    let session = Arc::new(load_session(&session_path).await);
+    let pool = grammers_client::SenderPool::new(Arc::clone(&session), api_id);
+    // runner 必须在后台跑，否则所有网络请求都会挂起。
+    let _runner = tokio::spawn(pool.runner.run());
+    let client = Client::new(pool.handle);
+
+    if !client.is_authorized().await? {
+        info!("未登录，进入交互式登录");
+        login_interactive(&client).await?;
+        save_session(&session, &session_path).await?;
+    }
+
+    match cli.cmd {
+        Cmd::Login => {
+            info!("已登录");
+        }
+        Cmd::Once => {
+            let mut relay = Relay::new(client, cfg).await?;
+            relay.store.recover().await?;
+            relay.run_cycle(&transform::transform_arc()).await?;
+        }
+        Cmd::Run => {
+            let mut relay = Relay::new(client, cfg).await?;
+            let recovered = relay.store.recover().await?;
+            if recovered > 0 {
+                info!("recovered {recovered} source(s) stuck in processing");
+            }
+            let transform = transform::transform_arc();
+            // 节拍由 Relay 内部的拉取节拍器控制，这里只负责循环，
+            // 这样 `once` 与 `run` 共用同一套拉取节拍语义。
+            loop {
+                if let Err(e) = relay.run_cycle(&transform).await {
+                    error!("cycle failed: {e:#}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn session_path(cfg: &Config) -> String {
+    format!("{}-session.json", cfg.db_path)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionFile {
+    home_dc: i32,
+    dc_options: Vec<SessionDc>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionDc {
+    id: i32,
+    ipv4: String,
+    auth_key: Option<Vec<u8>>,
+}
+
+/// 把 session 的授权信息落盘。peer 缓存不存（重新解析即可，`resolve_username` 很便宜）。
+async fn save_session(session: &MemorySession, path: &str) -> anyhow::Result<()> {
+    use grammers_session::types::PeerId;
+    let home_dc = session.home_dc_id()?;
+    let mut dc_options = Vec::new();
+    for dc_id in 1..=5 {
+        if let Some(dc) = session.dc_option(dc_id)? {
+            dc_options.push(SessionDc {
+                id: dc.id,
+                ipv4: dc.ipv4.ip().to_string(),
+                auth_key: dc.auth_key.map(|k| k.to_vec()),
+            });
+        }
+    }
+    let _ = PeerId::self_user(); // 保持 import 有用；peer 缓存不持久化
+    let file = SessionFile {
+        home_dc,
+        dc_options,
+    };
+    std::fs::write(path, serde_json::to_vec_pretty(&file)?)?;
+    info!("session 已保存到 {path}");
+    Ok(())
+}
+
+async fn load_session(path: &str) -> MemorySession {
+    let data: Option<SessionFile> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let session = MemorySession::default();
+    let Some(data) = data else { return session };
+    if session.set_home_dc_id(data.home_dc).await.is_err() {
+        return MemorySession::default();
+    }
+    for dc in data.dc_options {
+        use std::net::Ipv4Addr;
+        let Ok(ipv4) = dc.ipv4.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let opt = grammers_session::types::DcOption {
+            id: dc.id,
+            ipv4: std::net::SocketAddrV4::new(ipv4, 443),
+            ipv6: std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+            auth_key: dc.auth_key.and_then(|k| k.try_into().ok()),
+        };
+        let _ = session.set_dc_option(&opt).await;
+    }
+    session
+}
+
+async fn login_interactive(client: &Client) -> Result<()> {
+    let api_hash = std::env::var("TG_API_HASH")?;
+    let phone = rprompt("手机号（含国家码，如 +8613800000000）: ")?;
+    let token = client.request_login_code(&phone, &api_hash).await?;
+    let code = rprompt("验证码: ")?;
+    match client.sign_in(&token, &code).await {
+        Ok(_) => info!("登录成功"),
+        Err(grammers_client::SignInError::PasswordRequired(pt)) => {
+            let pwd = rprompt("两步验证密码: ")?;
+            client.check_password(pt, pwd.trim().as_bytes()).await?;
+            info!("登录成功（2FA）");
+        }
+        Err(e) => return Err(anyhow::anyhow!("登录失败: {e}")),
+    }
+    Ok(())
+}
+
+fn rprompt(label: &str) -> Result<String> {
+    use std::io::{BufRead, Write};
+    print!("{label}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}

@@ -1,0 +1,60 @@
+# tg-relay
+
+把一个 Telegram 群的消息流式交给你的异步转换器，再把结果按固定节拍发出去，
+**不重不漏**。
+
+[English](README.md) · [设计文档](docs/design.md)
+
+```rust
+pub fn transform<'a>(msgs: &'a [Message], ctx: &'a mut Ctx) -> OutStream<'a> {
+    Box::pin(async_stream::stream! {
+        for m in msgs {
+            if m.outgoing() { continue; }
+            yield m.text().trim().to_uppercase();
+        }
+    })
+}
+```
+
+这就是全部接口。调度、游标、去重、限频、崩溃恢复都由框架负责。
+
+## 为什么需要它
+
+Bot API 读不到群历史，很多群也不放 bot 进来。要「读群 → 转换 → 发出去」，
+必须以**用户账号**身份走 MTProto。这个框架专做这一件事，约一千行，
+建立在 `grammers-client` 与 `sqlx` 之上。
+
+## 快速开始
+
+```bash
+mise install                 # 或手工装 rust 1.89+
+cp relay.toml.example relay.toml
+export TG_API_ID=... TG_API_HASH=...    # https://my.telegram.org
+cargo run --release -- login
+cargo run --release -- run
+```
+
+然后改 `src/transform.rs`。
+
+## 保证
+
+| 性质 | 实现方式 |
+|---|---|
+| 至多一次 | 每条输出带一次性 emoji 标记；发送前在目标群近期历史里回查 |
+| 至少一次 | `sources` 只在窗口完整提交时标记为完成 |
+| 顺序 | 输出按其窗口首条源消息 id、再按序号排序 |
+| 积压优先 | `ingest` 从游标向后分页，最老的积压就是第一批输入 |
+| 两个节拍 | 拉取节拍与发送节拍相互独立，都以秒配置 |
+
+唯一无法靠单一机制消除的缺口是「已发出」与「已落库」之间的崩溃窗口，
+这正是同时保留标记回查与状态机的原因。
+
+## 代码结构
+
+- `src/relay.rs` — 拉取、转换、发送、游标
+- `src/store.rs` — SQLite 访问
+- `src/pacer.rs` — 节拍
+- `src/transform.rs` — **你的代码**
+- `migrations/` — 表结构
+
+设计取舍与崩溃恢复的论证见 [docs/design.md](docs/design.md)。
