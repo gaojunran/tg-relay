@@ -3,7 +3,7 @@
 //! 不重不漏靠三层：
 //!   1. 游标：只处理 id 大于游标的源消息；未提交的会把游标退回去
 //!   2. 状态机：sources 主键去重；outputs 独立记录每条产出
-//!   3. 出站标记：每条输出前缀一次性标记，发送前在目标群历史里回查
+//!   3. 出站标记（可选，默认关闭）：每条输出前缀一次性标记，发送前在目标群历史里回查
 
 use anyhow::{anyhow, Result};
 use grammers_client::{Client, InvocationError};
@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, StartFrom};
 use crate::pacer::Pacer;
 use crate::store::{now, SourceRow, Store};
 
@@ -79,7 +79,7 @@ pub struct Relay {
     pub store: Store,
     pub cfg: Config,
     pub source: PeerRef,
-    pub target: PeerRef,
+    pub target: Option<PeerRef>,
     pub send_pacer: Pacer,
     pub fetch_pacer: Pacer,
 }
@@ -91,16 +91,12 @@ fn new_tag() -> String {
         .collect()
 }
 
-fn tag_prefix(tag: &str) -> String {
-    tag.chars().take(TAG_LENGTH / 2).collect()
-}
-
 /// 在目标群最近 200 条里找带这个标记的那条，用于弥合「发出去了但没落库」的崩溃窗口。
+/// 必须匹配完整标记：8 位取 4 位只剩 1296 种，200 条窗口下误认领概率约 14%。
 async fn find_by_tag(client: &Client, target: PeerRef, tag: &str) -> Result<Option<i32>> {
-    let prefix = tag_prefix(tag);
     let mut it = client.iter_messages(target).limit(200);
     while let Some(m) = it.next().await? {
-        if m.outgoing() && m.text().contains(&prefix) {
+        if m.outgoing() && m.text().contains(tag) {
             return Ok(Some(m.id()));
         }
     }
@@ -111,7 +107,12 @@ impl Relay {
     pub async fn new(client: Client, cfg: Config) -> Result<Self> {
         let store = Store::open(&cfg.db_path).await?;
         let source = resolve(&client, &cfg.source_chat).await?;
-        let target = resolve(&client, &cfg.target_chat).await?;
+        // dry_run 不发送，目标会话允许不存在
+        let target = if cfg.dry_run {
+            None
+        } else {
+            Some(resolve(&client, &cfg.target_chat).await?)
+        };
         let send_pacer = Pacer::new(cfg.send_interval());
         let fetch_pacer = Pacer::new(cfg.fetch_interval());
         Ok(Self {
@@ -129,6 +130,40 @@ impl Relay {
         peer_id(self.source)
     }
 
+    /// 按 `start_from` 调整起始游标，**只在启动时调用一次**。
+    ///
+    /// 放到 `ingest` 里会在每轮拉取时都往前跳，把处理期间新到的消息甩掉。
+    pub async fn align_start_cursor(&self) -> Result<()> {
+        let chat_id = self.source_id();
+        let last = self.store.cursor(chat_id).await?;
+        let jump = match self.cfg.start_from {
+            StartFrom::Oldest => false,
+            StartFrom::NewestOnce => last == 0,
+            StartFrom::NewestAlways => true,
+        };
+        if !jump {
+            return Ok(());
+        }
+        let Some(newest) = self
+            .client
+            .iter_messages(self.source)
+            .limit(1)
+            .next()
+            .await?
+        else {
+            return Ok(());
+        };
+        let newest_id = newest.id() as i64;
+        if newest_id > last {
+            self.store.set_cursor(chat_id, newest_id).await?;
+            info!(
+                "start_from={:?}, cursor starts at newest id={newest_id}",
+                self.cfg.start_from
+            );
+        }
+        Ok(())
+    }
+
     /// 拉取游标之后的**最早**一批消息并入库，返回新入队数量。
     ///
     /// 关键：`offset_id(cursor)` + `reverse()` 让服务端从游标之后正序返回，
@@ -137,22 +172,8 @@ impl Relay {
     pub async fn ingest(&self) -> Result<usize> {
         let chat_id = self.source_id();
         self.store.rewind_cursor_if_needed(chat_id).await?;
-        let mut last = self.store.cursor(chat_id).await?;
-
-        // 首次启动且不需要补发积压：把游标直接推到最后一条，从此刻开始跟。
-        if !self.cfg.backfill && last == 0 {
-            if let Some(newest) = self
-                .client
-                .iter_messages(self.source)
-                .limit(1)
-                .next()
-                .await?
-            {
-                last = newest.id() as i64;
-                self.store.set_cursor(chat_id, last).await?;
-                info!("backfill disabled, starting from id={last}");
-            }
-        }
+        // 起始游标策略在启动时（`align_start_cursor`）已经应用过，这里只看游标。
+        let last = self.store.cursor(chat_id).await?;
 
         let mut it = self
             .client
@@ -246,7 +267,11 @@ impl Relay {
                 if text.trim().is_empty() {
                     continue;
                 }
-                let tag = new_tag();
+                let tag = if self.cfg.outbound_tag {
+                    new_tag()
+                } else {
+                    String::new()
+                };
                 self.store
                     .add_output(chat_id, window_key, seq, &text, &tag)
                     .await?;
@@ -285,17 +310,35 @@ impl Relay {
             }
             let n = batch.len();
             for row in batch {
-                if let Some(existing) = find_by_tag(&self.client, self.target, &row.tag).await? {
-                    self.store
-                        .mark_sent(row.out_id, Some(existing as i64))
-                        .await?;
-                    info!("adopted already-sent output {} as {existing}", row.out_id);
+                let body = if row.tag.is_empty() {
+                    row.text.clone()
+                } else {
+                    format!("{}\n{}", row.tag, row.text)
+                };
+
+                if self.cfg.dry_run {
+                    self.store.mark_sent(row.out_id, None).await?;
+                    info!("[dry_run] would send:\n{body}");
+                    sent += 1;
                     continue;
                 }
 
+                let Some(target) = self.target else {
+                    return Err(anyhow!("target_chat 未解析，无法发送"));
+                };
+
+                if self.cfg.outbound_tag {
+                    if let Some(existing) = find_by_tag(&self.client, target, &row.tag).await? {
+                        self.store
+                            .mark_sent(row.out_id, Some(existing as i64))
+                            .await?;
+                        info!("adopted already-sent output {} as {existing}", row.out_id);
+                        continue;
+                    }
+                }
+
                 self.send_pacer.wait().await;
-                let body = format!("{}\n{}", row.tag, row.text);
-                match self.client.send_message(self.target, &body).await {
+                match self.client.send_message(target, &body).await {
                     Ok(m) => {
                         self.store
                             .mark_sent(row.out_id, Some(m.id() as i64))
@@ -358,6 +401,23 @@ fn flood_seconds(e: &grammers_client::sender::RpcError) -> u64 {
 }
 
 pub async fn resolve(client: &Client, name: &str) -> Result<PeerRef> {
+    let name = name.trim();
+    // 纯数字：在对话框列表里按 id 找（私有群/无用户名群只能用这种方式）
+    if let Ok(id) = name.parse::<i64>() {
+        let mut dialogs = client.iter_dialogs();
+        while let Some(d) = dialogs.next().await? {
+            if d.peer.id().bare_id() != Some(id) {
+                continue;
+            }
+            if let Some(r) = d.peer.to_ref().await.map_err(|e| anyhow!("{e}"))? {
+                return Ok(r);
+            }
+        }
+        return Err(anyhow!(
+            "会话 {name} 不在当前账号的对话框列表里（未加入该会话，或 id 不对）"
+        ));
+    }
+
     if let Some(peer) = client
         .resolve_username(name.trim_start_matches('@'))
         .await?

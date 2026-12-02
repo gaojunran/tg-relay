@@ -69,6 +69,7 @@ async fn main() -> Result<()> {
         Cmd::Once => {
             let mut relay = Relay::new(client, cfg).await?;
             relay.store.recover().await?;
+            relay.align_start_cursor().await?;
             relay.run_cycle(&transform::transform_arc()).await?;
         }
         Cmd::Run => {
@@ -77,6 +78,7 @@ async fn main() -> Result<()> {
             if recovered > 0 {
                 info!("recovered {recovered} source(s) stuck in processing");
             }
+            relay.align_start_cursor().await?;
             let transform = transform::transform_arc();
             // 节拍由 Relay 内部的拉取节拍器控制，这里只负责循环，
             // 这样 `once` 与 `run` 共用同一套拉取节拍语义。

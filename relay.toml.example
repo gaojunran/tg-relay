@@ -1,5 +1,7 @@
+# 源会话：贴微信号的群；目标会话：发查号结果的地方
+# 支持 @username，也支持纯数字 chat id（数字会从当前账号的对话框列表里查找）
 source_chat = "@your_source_group"
-target_chat = "@your_source_group"
+target_chat = "@your_target_group"
 db_path = "relay.sqlite3"
 
 # 两个节拍（秒）
@@ -10,10 +12,22 @@ send_interval = 0            # 0 = 不限；>0 时跨窗口连续计时
 fetch_limit = 1000
 window_size = 20
 max_source_age = 2592000     # 30 天
-backfill = true      # false = 首次启动直接从最新一条开始跟，不补历史
+
+# 起始游标策略：
+#   oldest         从最早一条开始，历史全部当作积压消化
+#   newest_once    仅首次启动（库里没游标）跳到最新；之后从游标续，停机期间的消息仍会补
+#   newest_always  每次启动都跳到最新，停机期间的消息永久丢弃
+start_from = "oldest"
+
+# 只打日志、不实际发送，用来观察一段时间的产出
+dry_run = false
 
 # 单次从库里取多少条待发（内存上限，不是节拍）
 send_batch = 200
+
+# 出站幂等标记：每条消息前加一行随机 emoji，发送前回查认领，实现至多一次
+# 默认关闭：关着的时候输出就是转换器 yield 的原文
+outbound_tag = false
 
 # 失败处理
 max_attempts = 5

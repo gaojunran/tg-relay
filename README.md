@@ -42,15 +42,15 @@ Then edit `src/transform.rs`.
 
 | Property | How |
 |---|---|
-| At-most-once | Every output carries a one-off emoji tag; before sending we scan the target's recent history for it |
+| At-most-once (optional) | With `outbound_tag = true`, every output carries a one-off emoji tag; before sending we scan the target's recent history for the full tag |
 | At-least-once | `sources` rows are only marked done inside the commit of a completed window |
 | Ordering | Outputs are ordered by their window's first source message id, then by sequence |
 | Backlog first | `ingest` pages forward from the cursor, so the oldest pending messages are the first input |
 | Two pacers | Fetch cadence and send cadence are independent, both configurable in seconds |
 
 The one gap that cannot be closed by any single mechanism is a crash between
-"message sent" and "state persisted". That is why both the tag lookup and the
-state machine exist.
+"message sent" and "state persisted". The optional tag lookup (`outbound_tag`,
+off by default) covers it; with it off, only the state machine and cursor remain.
 
 ## Where things live
 

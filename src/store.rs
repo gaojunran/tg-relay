@@ -106,21 +106,23 @@ impl Store {
 
     /// 有未处理完的源消息时把游标退回去，否则这些消息再也不会被拉出来。
     pub async fn rewind_cursor_if_needed(&self, chat_id: i64) -> Result<Option<i64>> {
-        let row: Option<(i64,)> =
+        // 没有待处理行时 MIN() 返回 NULL。必须用 Option 接：NULL 被当作 0 解码时，
+        // 游标会被退回 -1，把「不补历史」直接废掉。
+        let row: Option<(Option<i64>,)> =
             sqlx::query_as("SELECT MIN(msg_id) FROM sources WHERE chat_id = ? AND state = 'new'")
                 .bind(chat_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        if let Some((lo,)) = row {
-            sqlx::query("UPDATE cursors SET last_id = ? WHERE chat_id = ? AND last_id > ?")
-                .bind(lo - 1)
-                .bind(chat_id)
-                .bind(lo - 1)
-                .execute(&self.pool)
-                .await?;
-            return Ok(Some(lo));
-        }
-        Ok(None)
+        let Some((Some(lo),)) = row else {
+            return Ok(None);
+        };
+        sqlx::query("UPDATE cursors SET last_id = ? WHERE chat_id = ? AND last_id > ?")
+            .bind(lo - 1)
+            .bind(chat_id)
+            .bind(lo - 1)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(lo))
     }
 
     // ── 源消息 ────────────────────────────────────────────
@@ -340,5 +342,26 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：没有待处理源消息时，`MIN(msg_id)` 是 NULL，游标不能被退回到 -1。
+    #[tokio::test]
+    async fn rewind_ignores_empty_sources() {
+        let path =
+            std::env::temp_dir().join(format!("tg-relay-rewind-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+
+        store.set_cursor(1, 100).await.unwrap();
+        assert_eq!(store.rewind_cursor_if_needed(1).await.unwrap(), None);
+        assert_eq!(store.cursor(1).await.unwrap(), 100);
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }
