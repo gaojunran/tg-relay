@@ -45,6 +45,13 @@ fn default_start_from() -> StartFrom {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Telegram 应用凭据（https://my.telegram.org）。环境变量 TG_API_ID / TG_API_HASH 优先；
+    /// 两个都不给就启动失败。`api_hash` 只在交互式 `login` 时需要。
+    #[serde(default)]
+    pub api_id: Option<i32>,
+    #[serde(default)]
+    pub api_hash: Option<String>,
+
     pub source_chat: String,
     pub target_chat: String,
 

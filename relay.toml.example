@@ -4,6 +4,11 @@ source_chat = "@your_source_group"
 target_chat = "@your_target_group"
 db_path = "relay.sqlite3"
 
+# Telegram 应用凭据（https://my.telegram.org）。环境变量 TG_API_ID / TG_API_HASH 优先；
+# 配在这里就可以直接 `cargo run -- run`，不需要再 export。
+# api_id = 123456
+# api_hash = "0123456789abcdef0123456789abcdef"
+
 # 两个节拍（秒）
 fetch_interval = 300
 send_interval = 0            # 0 = 不限；>0 时跨窗口连续计时

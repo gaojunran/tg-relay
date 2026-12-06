@@ -45,7 +45,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let cfg = Config::load(&cli.config)?;
-    let api_id: i32 = std::env::var("TG_API_ID")?.parse()?;
+    let api_id = api_id(&cfg)?;
 
     // MemorySession + 退出时快照到文件：grammers-session 的 sqlite-storage 会内嵌一份
     // sqlite3，与 sqlx 的 bundled sqlite3 产生重复符号，链接失败。这里自己存 JSON。
@@ -58,7 +58,7 @@ async fn main() -> Result<()> {
 
     if !client.is_authorized().await? {
         info!("未登录，进入交互式登录");
-        login_interactive(&client).await?;
+        login_interactive(&client, &api_hash(&cfg)?).await?;
         save_session(&session, &session_path).await?;
     }
 
@@ -94,6 +94,23 @@ async fn main() -> Result<()> {
 
 fn session_path(cfg: &Config) -> String {
     format!("{}-session.json", cfg.db_path)
+}
+
+/// 环境变量优先，其次 relay.toml；两边都没有就报能看懂的错误。
+fn api_id(cfg: &Config) -> Result<i32> {
+    match std::env::var("TG_API_ID") {
+        Ok(v) => Ok(v.parse()?),
+        Err(_) => cfg.api_id.ok_or_else(|| {
+            anyhow::anyhow!("缺少 api_id：在 relay.toml 里写 api_id，或设置环境变量 TG_API_ID")
+        }),
+    }
+}
+
+fn api_hash(cfg: &Config) -> Result<String> {
+    std::env::var("TG_API_HASH")
+        .ok()
+        .or_else(|| cfg.api_hash.clone())
+        .ok_or_else(|| anyhow::anyhow!("缺少 api_hash：在 relay.toml 里写 api_hash，或设置环境变量 TG_API_HASH"))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -158,10 +175,9 @@ async fn load_session(path: &str) -> MemorySession {
     session
 }
 
-async fn login_interactive(client: &Client) -> Result<()> {
-    let api_hash = std::env::var("TG_API_HASH")?;
+async fn login_interactive(client: &Client, api_hash: &str) -> Result<()> {
     let phone = rprompt("手机号（含国家码，如 +8613800000000）: ")?;
-    let token = client.request_login_code(&phone, &api_hash).await?;
+    let token = client.request_login_code(&phone, api_hash).await?;
     let code = rprompt("验证码: ")?;
     match client.sign_in(&token, &code).await {
         Ok(_) => info!("登录成功"),

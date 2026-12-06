@@ -31,10 +31,13 @@ job — about 1,000 lines, built on `grammers-client` and `sqlx`.
 ```bash
 mise install                 # 或手工装 rust 1.89+
 cp relay.toml.example relay.toml
-export TG_API_ID=... TG_API_HASH=...    # https://my.telegram.org
+# put api_id / api_hash in relay.toml, or export TG_API_ID=... TG_API_HASH=...
 cargo run --release -- login
 cargo run --release -- run
 ```
+
+The Telegram app credentials come from https://my.telegram.org. Either write `api_id` / `api_hash`
+into `relay.toml`, or leave them out and export `TG_API_ID` / `TG_API_HASH`; the environment wins.
 
 Then edit `src/transform.rs`.
 

@@ -29,10 +29,13 @@ Bot API 读不到群历史，很多群也不放 bot 进来。要「读群 → �
 ```bash
 mise install                 # 或手工装 rust 1.89+
 cp relay.toml.example relay.toml
-export TG_API_ID=... TG_API_HASH=...    # https://my.telegram.org
+# 把 api_id / api_hash 写进 relay.toml，或者 export TG_API_ID=... TG_API_HASH=...
 cargo run --release -- login
 cargo run --release -- run
 ```
+
+Telegram 应用凭据从 https://my.telegram.org 拿。可以写进 `relay.toml` 的 `api_id` / `api_hash`，
+也可以留空、改用环境变量——环境变量优先。
 
 然后改 `src/transform.rs`。
 
