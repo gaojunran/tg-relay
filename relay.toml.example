@@ -32,3 +32,7 @@ outbound_tag = false
 # 失败处理
 max_attempts = 5
 flood_wait_cap = 300
+
+# 系统通知（查号失败等）发到哪个会话；空 = 关闭
+# 支持 `me`（自己的收藏夹）、`@用户名`、数字 id
+notify_chat = ""

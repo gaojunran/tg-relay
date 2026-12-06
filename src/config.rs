@@ -84,6 +84,11 @@ pub struct Config {
     pub max_attempts: u32,
     #[serde(default = "default_flood_wait_cap")]
     pub flood_wait_cap: u64,
+
+    /// 系统通知（如查号失败）发到哪个会话；空 = 关闭。
+    /// 支持 `me`（自己的收藏夹）、`@用户名`、数字 id。
+    #[serde(default)]
+    pub notify_chat: String,
 }
 
 impl Config {

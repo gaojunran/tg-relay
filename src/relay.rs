@@ -12,7 +12,7 @@ use rand::Rng;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -22,6 +22,9 @@ use crate::store::{now, SourceRow, Store};
 
 const TAG_ALPHABET: [char; 6] = ['🟥', '🟧', '🟨', '🟩', '🟦', '🟪'];
 const TAG_LENGTH: usize = 8;
+
+/// 同样的系统通知在这个窗口内只发一次，避免服务持续故障时刷屏。
+const NOTICE_DEDUP: Duration = Duration::from_secs(300);
 
 /// 转换函数：拿到一个窗口的源消息，流式吐出要发的内容。
 ///
@@ -40,6 +43,7 @@ pub struct Ctx {
     scope: String,
     persisted: HashMap<String, String>,
     dirty: Vec<(String, String)>,
+    notices: Vec<String>,
 }
 
 impl Ctx {
@@ -48,6 +52,7 @@ impl Ctx {
             scope: scope.into(),
             persisted,
             dirty: Vec::new(),
+            notices: Vec::new(),
         }
     }
 
@@ -72,6 +77,17 @@ impl Ctx {
     pub fn take_dirty(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.dirty)
     }
+
+    /// 给运营者的系统通知：不会发到目标会话，只走 `notify_chat`。
+    /// 这是给业务转换器用的扩展点，仓库自带的示例转换器不调用，所以允许未使用。
+    #[allow(dead_code)]
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.notices.push(text.into());
+    }
+
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
 }
 
 pub struct Relay {
@@ -80,8 +96,10 @@ pub struct Relay {
     pub cfg: Config,
     pub source: PeerRef,
     pub target: Option<PeerRef>,
+    pub notify: Option<PeerRef>,
     pub send_pacer: Pacer,
     pub fetch_pacer: Pacer,
+    last_notice: Option<(String, Instant)>,
 }
 
 fn new_tag() -> String {
@@ -115,14 +133,21 @@ impl Relay {
         };
         let send_pacer = Pacer::new(cfg.send_interval());
         let fetch_pacer = Pacer::new(cfg.fetch_interval());
+        let notify = if cfg.notify_chat.trim().is_empty() {
+            None
+        } else {
+            Some(resolve(&client, &cfg.notify_chat).await?)
+        };
         Ok(Self {
             client,
             store,
             cfg,
             source,
             target,
+            notify,
             send_pacer,
             fetch_pacer,
+            last_notice: None,
         })
     }
 
@@ -282,6 +307,11 @@ impl Relay {
             }
         }
 
+        // 系统通知（查号失败等）只发给运营者，不进目标会话
+        for notice in ctx.take_notices() {
+            self.send_notice(&notice).await?;
+        }
+
         // 窗口收尾
         self.drain(chat_id).await?;
         crate::transform::on_window_committed(&mut ctx, present.len());
@@ -371,6 +401,29 @@ impl Relay {
         }
     }
 
+    /// 系统通知：只发给 `notify_chat`，同样的内容在 `NOTICE_DEDUP` 内不重复发。
+    async fn send_notice(&mut self, text: &str) -> Result<()> {
+        let Some(target) = self.notify else {
+            warn!("[notice] {text}");
+            return Ok(());
+        };
+        if let Some((last, at)) = &self.last_notice {
+            if last == text && at.elapsed() < NOTICE_DEDUP {
+                return Ok(());
+            }
+        }
+        match self.client.send_message(target, format!("[tg-relay] {text}")).await {
+            Ok(_) => {
+                self.last_notice = Some((text.to_owned(), Instant::now()));
+                Ok(())
+            }
+            Err(e) => {
+                warn!("系统通知发送失败: {e}");
+                Ok(())
+            }
+        }
+    }
+
     /// 一次完整生命周期：拉取 → 逐窗口转换并发送。
     ///
     /// 拉取前经过拉取节拍器，所以两次 `ingest` 之间必然间隔 `fetch_interval`；
@@ -402,6 +455,15 @@ fn flood_seconds(e: &grammers_client::sender::RpcError) -> u64 {
 
 pub async fn resolve(client: &Client, name: &str) -> Result<PeerRef> {
     let name = name.trim();
+    // `me`：自己的收藏夹（Saved Messages）
+    if name.eq_ignore_ascii_case("me") {
+        let me = client.get_me().await?;
+        return grammers_client::peer::Peer::User(me)
+            .to_ref()
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .ok_or_else(|| anyhow!("拿不到自己的 peer 引用"));
+    }
     // 纯数字：在对话框列表里按 id 找（私有群/无用户名群只能用这种方式）
     if let Ok(id) = name.parse::<i64>() {
         let mut dialogs = client.iter_dialogs();
