@@ -412,7 +412,11 @@ impl Relay {
                 return Ok(());
             }
         }
-        match self.client.send_message(target, format!("[tg-relay] {text}")).await {
+        match self
+            .client
+            .send_message(target, format!("[tg-relay] {text}"))
+            .await
+        {
             Ok(_) => {
                 self.last_notice = Some((text.to_owned(), Instant::now()));
                 Ok(())
@@ -489,6 +493,14 @@ pub async fn resolve(client: &Client, name: &str) -> Result<PeerRef> {
         }
     }
     Err(anyhow!("无法解析会话 {name}"))
+}
+
+/// 纯发送：复用当前配置与会话，把一段纯文本发到指定会话。
+/// 供外部命令（如 `wxphone --send`）调用，不经过窗口、游标和去重逻辑。
+pub async fn send_plain(client: &Client, chat: &str, text: &str) -> Result<()> {
+    let peer = resolve(client, chat).await?;
+    client.send_message(peer, text).await?;
+    Ok(())
 }
 
 pub fn peer_id(p: PeerRef) -> i64 {

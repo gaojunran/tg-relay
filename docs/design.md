@@ -120,6 +120,16 @@
 
 同样的通知内容 5 分钟内只发一次，避免服务持续故障时刷屏。通知发送失败不影响主流程。
 
+## 手动发送（`send`）
+
+`send` 子命令复用同一份 `relay.toml` 与 session，把一段纯文本发到 `target_chat`
+（可用 `--chat` 覆盖），不进入窗口、游标和去重逻辑，也不看 `dry_run`。它存在的目的是让外部工具（例如
+`wxphone --send`）借用 relay 的 Telegram 身份发一条消息，而不必重新实现登录与解析。
+
+目标会话默认取 `relay.toml` 的 `target_chat`，`--chat` 可覆盖；解析与 `source_chat` /
+`target_chat` 相同：`me`、`@username` 或数字 id。正文可以走 `--text`，也可以从 stdin
+读（省略 `--text` 时）。未登录时直接报错，不做交互式登录。
+
 ## 已知边界
 
 1. **「不漏」的前提是进程在跑。** 停机期间的消息，重启后能拉回来的会补上；

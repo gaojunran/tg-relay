@@ -35,6 +35,15 @@ enum Cmd {
     Run,
     /// 只跑一个生命周期
     Once,
+    /// 发送一条纯文本到会话（默认用 relay.toml 的 target_chat）
+    Send {
+        /// 目标会话：@username、数字 id 或 me；省略时用 target_chat
+        #[arg(long)]
+        chat: Option<String>,
+        /// 要发送的文本；省略时从 stdin 读取
+        #[arg(long)]
+        text: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -56,36 +65,66 @@ async fn main() -> Result<()> {
     let _runner = tokio::spawn(pool.runner.run());
     let client = Client::new(pool.handle);
 
-    if !client.is_authorized().await? {
-        info!("未登录，进入交互式登录");
-        login_interactive(&client, &api_hash(&cfg)?).await?;
-        save_session(&session, &session_path).await?;
-    }
+    let authorized = client.is_authorized().await?;
 
     match cli.cmd {
-        Cmd::Login => {
-            info!("已登录");
-        }
-        Cmd::Once => {
-            let mut relay = Relay::new(client, cfg).await?;
-            relay.store.recover().await?;
-            relay.align_start_cursor().await?;
-            relay.run_cycle(&transform::transform_arc()).await?;
-        }
-        Cmd::Run => {
-            let mut relay = Relay::new(client, cfg).await?;
-            let recovered = relay.store.recover().await?;
-            if recovered > 0 {
-                info!("recovered {recovered} source(s) stuck in processing");
+        // 纯发送：不进入窗口/游标逻辑，也不需要交互式登录（没有会话就直接报错，
+        // 否则会和从 stdin 读消息正文抢输入）。
+        Cmd::Send { chat, text } => {
+            if !authorized {
+                anyhow::bail!("未登录：先运行 `tg-relay login`");
             }
-            relay.align_start_cursor().await?;
-            let transform = transform::transform_arc();
-            // 节拍由 Relay 内部的拉取节拍器控制，这里只负责循环，
-            // 这样 `once` 与 `run` 共用同一套拉取节拍语义。
-            loop {
-                if let Err(e) = relay.run_cycle(&transform).await {
-                    error!("cycle failed: {e:#}");
+            let chat = match chat {
+                Some(chat) => chat,
+                None if cfg.target_chat.trim().is_empty() => {
+                    anyhow::bail!("未指定 --chat，且 relay.toml 的 target_chat 为空");
                 }
+                None => cfg.target_chat.clone(),
+            };
+            let body = match text {
+                Some(text) => text,
+                None => read_stdin()?,
+            };
+            let body = body.trim_end();
+            if body.is_empty() {
+                anyhow::bail!("发送内容为空");
+            }
+            relay::send_plain(&client, &chat, body).await?;
+            info!("已发送到 {chat}");
+        }
+        cmd => {
+            if !authorized {
+                info!("未登录，进入交互式登录");
+                login_interactive(&client, &api_hash(&cfg)?).await?;
+                save_session(&session, &session_path).await?;
+            }
+            match cmd {
+                Cmd::Login => {
+                    info!("已登录");
+                }
+                Cmd::Once => {
+                    let mut relay = Relay::new(client, cfg).await?;
+                    relay.store.recover().await?;
+                    relay.align_start_cursor().await?;
+                    relay.run_cycle(&transform::transform_arc()).await?;
+                }
+                Cmd::Run => {
+                    let mut relay = Relay::new(client, cfg).await?;
+                    let recovered = relay.store.recover().await?;
+                    if recovered > 0 {
+                        info!("recovered {recovered} source(s) stuck in processing");
+                    }
+                    relay.align_start_cursor().await?;
+                    let transform = transform::transform_arc();
+                    // 节拍由 Relay 内部的拉取节拍器控制，这里只负责循环，
+                    // 这样 `once` 与 `run` 共用同一套拉取节拍语义。
+                    loop {
+                        if let Err(e) = relay.run_cycle(&transform).await {
+                            error!("cycle failed: {e:#}");
+                        }
+                    }
+                }
+                Cmd::Send { .. } => unreachable!(),
             }
         }
     }
@@ -110,7 +149,11 @@ fn api_hash(cfg: &Config) -> Result<String> {
     std::env::var("TG_API_HASH")
         .ok()
         .or_else(|| cfg.api_hash.clone())
-        .ok_or_else(|| anyhow::anyhow!("缺少 api_hash：在 relay.toml 里写 api_hash，或设置环境变量 TG_API_HASH"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "缺少 api_hash：在 relay.toml 里写 api_hash，或设置环境变量 TG_API_HASH"
+            )
+        })
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -189,6 +232,13 @@ async fn login_interactive(client: &Client, api_hash: &str) -> Result<()> {
         Err(e) => return Err(anyhow::anyhow!("登录失败: {e}")),
     }
     Ok(())
+}
+
+fn read_stdin() -> Result<String> {
+    use std::io::Read;
+    let mut buf = String::new();
+    std::io::stdin().read_to_string(&mut buf)?;
+    Ok(buf)
 }
 
 fn rprompt(label: &str) -> Result<String> {

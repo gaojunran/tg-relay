@@ -39,6 +39,19 @@ Telegram 应用凭据从 https://my.telegram.org 拿。可以写进 `relay.toml`
 
 然后改 `src/transform.rs`。
 
+## 手动发送
+
+复用 `relay.toml` 与已保存会话的一次性发送，不经过窗口、游标和去重。默认发到 `target_chat`，
+`--chat` 可覆盖：
+
+```bash
+cargo run --release -- send --text "hello"                 # 发到 target_chat
+printf 'line 1\nline 2' | cargo run --release -- send       # 从 stdin 读正文
+cargo run --release -- send --chat me --text "note to self" # 覆盖，例如收藏夹
+```
+
+`--chat` 支持 `@username`、数字 chat id（在对话框列表里查找）或 `me`。
+
 ## 保证
 
 | 性质 | 实现方式 |

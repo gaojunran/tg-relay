@@ -41,6 +41,19 @@ into `relay.toml`, or leave them out and export `TG_API_ID` / `TG_API_HASH`; the
 
 Then edit `src/transform.rs`.
 
+## Send a message
+
+One-off send that reuses `relay.toml` and the saved session — no window, cursor or dedup.
+It goes to `target_chat` unless `--chat` overrides it:
+
+```bash
+cargo run --release -- send --text "hello"                 # to target_chat
+printf 'line 1\nline 2' | cargo run --release -- send       # text from stdin
+cargo run --release -- send --chat me --text "note to self" # override, e.g. Saved Messages
+```
+
+`--chat` accepts `@username`, a numeric chat id (looked up in the dialog list), or `me`.
+
 ## Guarantees
 
 | Property | How |
