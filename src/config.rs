@@ -100,9 +100,18 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &str) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("读取配置文件 {path} 失败: {e}"))?;
-        let cfg: Self = toml::from_str(&text)?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            anyhow::anyhow!("读取配置文件 {path} 失败: {e}（用 --config 指定路径，或在配置所在目录运行）")
+        })?;
+        let mut cfg: Self = toml::from_str(&text)?;
+        // 相对路径相对配置文件解析：`--config /path/relay.toml` 在任意目录都能用，
+        // 库和 session 也不会落到调用者的 cwd 里。
+        let base = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        if let Some(base) = base.filter(|_| !std::path::Path::new(&cfg.db_path).is_absolute()) {
+            cfg.db_path = base.join(&cfg.db_path).to_string_lossy().into_owned();
+        }
         Ok(cfg)
     }
 
@@ -155,5 +164,18 @@ mod tests {
     #[test]
     fn dry_run_flag_parses() {
         assert!(parse("dry_run = true").dry_run);
+    }
+
+    #[test]
+    fn relative_db_path_is_resolved_against_the_config_dir() {
+        let dir = std::env::temp_dir().join(format!("tg-relay-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("relay.toml");
+        std::fs::write(&file, "source_chat = \"@a\"\ntarget_chat = \"@b\"\n").unwrap();
+
+        let cfg = Config::load(file.to_str().unwrap()).unwrap();
+        assert_eq!(cfg.db_path, dir.join("relay.sqlite3").to_string_lossy());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

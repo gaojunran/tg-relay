@@ -103,6 +103,12 @@
 `dry_run = true` 时不解析目标会话、不发送，只把本该发出的内容打到日志
 （`[dry_run] would send: ...`），并把输出标记为已发送，用来观察一段时间的产出。
 
+## 配置文件的相对路径
+
+配置里的相对路径（目前是 `db_path`，session 文件由它派生）**相对配置文件所在目录**解析，
+而不是相对当前工作目录。所以 `tg-relay --config /anywhere/relay.toml send` 在任意目录都能用，
+库和 session 也不会因为换了 cwd 而“丢”。
+
 ## 凭据
 
 `api_id` / `api_hash` 可以写在 `relay.toml` 里，也可以走环境变量 `TG_API_ID` / `TG_API_HASH`
