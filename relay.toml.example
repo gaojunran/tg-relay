@@ -22,7 +22,7 @@ max_source_age = 2592000     # 30 天
 #   oldest         从最早一条开始，历史全部当作积压消化
 #   newest_once    仅首次启动（库里没游标）跳到最新；之后从游标续，停机期间的消息仍会补
 #   newest_always  每次启动都跳到最新，停机期间的消息永久丢弃
-start_from = "oldest"
+start_from = "oldest"          # oldest / newest_once / newest_always / custom（custom 由 transform::custom_start() 给 unix 秒）
 
 # 只打日志、不实际发送，用来观察一段时间的产出
 dry_run = false

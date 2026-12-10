@@ -50,6 +50,28 @@ pub fn on_window_committed(ctx: &mut Ctx, produced: usize) {
     ctx.set("msgs_seen", (total + produced as u64).to_string());
 }
 
+/// `start_from = "custom"` 时，框架用它决定启动游标从哪里开始。
+///
+/// 返回 unix 秒（UTC）；启动时游标会被挪到该时刻**之前（含）最后一条**消息上，
+/// 之后的消息当作积压处理（已处理过的靠 sources 主键去重，不会重发）。
+/// 返回 `None` 会在启动时报错。
+///
+/// 一个算「今天 04:00（东八区）」的例子：
+///
+/// ```ignore
+/// pub fn custom_start() -> Option<i64> {
+///     const HOUR: i64 = 3600;
+///     let now = std::time::SystemTime::now()
+///         .duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+///     // +8h 当作东八区的“墙上时间”，截断到当天 0 点，再还原回 UTC 秒
+///     let day_start_cst = (now + 8 * HOUR) / (24 * HOUR) * (24 * HOUR) - 8 * HOUR;
+///     Some(day_start_cst + 4 * HOUR)
+/// }
+/// ```
+pub fn custom_start() -> Option<i64> {
+    None
+}
+
 /// 把函数包成 `Arc`，避免每轮重复构造。
 pub fn transform_arc() -> Transform {
     Arc::new(transform)

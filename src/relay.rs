@@ -165,6 +165,34 @@ impl Relay {
             StartFrom::Oldest => false,
             StartFrom::NewestOnce => last == 0,
             StartFrom::NewestAlways => true,
+            StartFrom::Custom => {
+                // 代码给的起点（unix 秒）——每次启动都把游标重新对齐到它，
+                // 已处理过的消息靠 sources 主键去重，不会重复发送
+                let Some(at) = crate::transform::custom_start() else {
+                    return Err(anyhow!(
+                        "start_from = \"custom\" 需要 transform::custom_start() 返回一个 unix 秒"
+                    ));
+                };
+                let at = at.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                // offset_date 取「该时刻之前（含）最近的一条」，游标停在它上面，
+                // 下一轮 ingest 正好从这一刻之后开始
+                let anchor = self
+                    .client
+                    .iter_messages(self.source)
+                    .offset_date(at)
+                    .limit(1)
+                    .next()
+                    .await?;
+                match anchor {
+                    Some(m) => {
+                        let id = m.id() as i64;
+                        self.store.set_cursor(chat_id, id).await?;
+                        info!("start_from=Custom({at}), cursor at id={id}");
+                    }
+                    None => info!("start_from=Custom({at}), 会话里没有更早的消息，游标保持 {last}"),
+                }
+                return Ok(());
+            }
         };
         if !jump {
             return Ok(());

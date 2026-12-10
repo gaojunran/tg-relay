@@ -38,6 +38,9 @@ pub enum StartFrom {
     NewestOnce,
     /// 每次启动都跳到最新，停机期间的消息永久丢弃
     NewestAlways,
+    /// 由代码指定起点：`transform::custom_start()` 返回 unix 秒；
+    /// 每次启动都把游标挪到该时刻之前（含）的最后一条消息，之后的积压照常补
+    Custom,
 }
 
 fn default_start_from() -> StartFrom {
@@ -101,7 +104,9 @@ pub struct Config {
 impl Config {
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| {
-            anyhow::anyhow!("读取配置文件 {path} 失败: {e}（用 --config 指定路径，或在配置所在目录运行）")
+            anyhow::anyhow!(
+                "读取配置文件 {path} 失败: {e}（用 --config 指定路径，或在配置所在目录运行）"
+            )
         })?;
         let mut cfg: Self = toml::from_str(&text)?;
         // 相对路径相对配置文件解析：`--config /path/relay.toml` 在任意目录都能用，
@@ -154,6 +159,10 @@ mod tests {
         assert_eq!(
             parse("start_from = \"newest_always\"").start_from,
             StartFrom::NewestAlways
+        );
+        assert_eq!(
+            parse("start_from = \"custom\"").start_from,
+            StartFrom::Custom
         );
         assert!(toml::from_str::<Config>(
             "source_chat = \"@a\"\ntarget_chat = \"@b\"\nstart_from = \"nope\""
