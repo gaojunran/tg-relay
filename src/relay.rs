@@ -238,6 +238,7 @@ impl Relay {
             .reverse(true)
             .limit(self.cfg.fetch_limit);
 
+        let mut scanned = 0usize;
         let mut fresh = 0usize;
         let mut max_id = last;
         while let Some(m) = it.next().await? {
@@ -245,15 +246,21 @@ impl Relay {
             if id <= last {
                 continue;
             }
-            self.store
+            scanned += 1;
+            // 已在 sources 里的（已处理或已入队）不会重新插入，也不算 new
+            if self
+                .store
                 .enqueue_source(chat_id, id, m.date().as_second())
-                .await?;
-            fresh += 1;
+                .await?
+            {
+                fresh += 1;
+            }
             max_id = max_id.max(id);
         }
-        if fresh > 0 {
+        // 即使一条新的都没有，也要把游标推过这一批，免得每轮都重扫
+        if max_id > last {
             self.store.set_cursor(chat_id, max_id).await?;
-            info!("ingested {fresh} msg(s) up to id={max_id}");
+            info!("ingested {fresh} new msg(s) (scanned {scanned}) up to id={max_id}");
         }
         Ok(fresh)
     }

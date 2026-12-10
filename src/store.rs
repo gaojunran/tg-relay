@@ -126,8 +126,9 @@ impl Store {
     }
 
     // ── 源消息 ────────────────────────────────────────────
-    pub async fn enqueue_source(&self, chat_id: i64, msg_id: i64, msg_date: i64) -> Result<()> {
-        sqlx::query(
+    /// 入队一条源消息；返回是否真的新插入（`INSERT OR IGNORE` 命中旧行时为 false）。
+    pub async fn enqueue_source(&self, chat_id: i64, msg_id: i64, msg_date: i64) -> Result<bool> {
+        let r = sqlx::query(
             "INSERT OR IGNORE INTO sources (chat_id, msg_id, msg_date, state, updated)
              VALUES (?, ?, ?, 'new', ?)",
         )
@@ -137,7 +138,7 @@ impl Store {
         .bind(now())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(r.rows_affected() > 0)
     }
 
     pub async fn take_new(&self, chat_id: i64, limit: usize) -> Result<Vec<SourceRow>> {
