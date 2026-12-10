@@ -16,6 +16,11 @@ use tracing_subscriber::EnvFilter;
 use crate::config::Config;
 use crate::relay::Relay;
 
+/// 一轮（含转换器）最多跑这么久：转换器批量查号是分钟级，给足余量。
+const CYCLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+/// 连续这么多轮失败就退出，交给 systemd / launchd 重启出新连接。
+const MAX_FAILURES: u32 = 3;
+
 #[derive(Parser)]
 #[command(name = "tg-relay", about = "Telegram 群消息流式中继")]
 struct Cli {
@@ -106,7 +111,17 @@ async fn main() -> Result<()> {
                     let mut relay = Relay::new(client, cfg).await?;
                     relay.store.recover().await?;
                     relay.align_start_cursor().await?;
-                    relay.run_cycle(&transform::transform_arc()).await?;
+                    let cycle = tokio::time::timeout(
+                        CYCLE_TIMEOUT,
+                        relay.run_cycle(&transform::transform_arc()),
+                    )
+                    .await;
+                    match cycle {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            return Err(anyhow::anyhow!("一轮超过 {CYCLE_TIMEOUT:?} 没有结束"))
+                        }
+                    }
                 }
                 Cmd::Run => {
                     let mut relay = Relay::new(client, cfg).await?;
@@ -118,9 +133,29 @@ async fn main() -> Result<()> {
                     let transform = transform::transform_arc();
                     // 节拍由 Relay 内部的拉取节拍器控制，这里只负责循环，
                     // 这样 `once` 与 `run` 共用同一套拉取节拍语义。
+                    //
+                    // 看门狗：Telegram 的 TCP 连接会静默死掉（收到 no ack、重传退避到分钟级），
+                    // grammers 的请求没有超时，整轮就永远挂在 await 上。单轮超过上限就直接
+                    // 退出，交给 systemd / launchd 重启出一条新连接。
+                    let mut failures = 0u32;
                     loop {
-                        if let Err(e) = relay.run_cycle(&transform).await {
-                            error!("cycle failed: {e:#}");
+                        match tokio::time::timeout(CYCLE_TIMEOUT, relay.run_cycle(&transform)).await
+                        {
+                            Ok(Ok(())) => failures = 0,
+                            Ok(Err(e)) => {
+                                failures += 1;
+                                error!("cycle failed ({failures}/{MAX_FAILURES}): {e:#}");
+                            }
+                            Err(_) => {
+                                error!(
+                                    "一轮超过 {CYCLE_TIMEOUT:?} 没有结束（连接卡死？），退出让进程管理器重连"
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                        if failures >= MAX_FAILURES {
+                            error!("连续 {MAX_FAILURES} 轮失败，退出让进程管理器重连");
+                            std::process::exit(1);
                         }
                     }
                 }

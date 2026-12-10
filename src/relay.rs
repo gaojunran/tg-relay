@@ -18,6 +18,9 @@ use tracing::{info, warn};
 
 use crate::config::{Config, StartFrom};
 use crate::pacer::Pacer;
+
+/// 拉取一次历史最多等这么久；超了就说明 Telegram 连接已经卡死，不会再回包。
+const INGEST_TIMEOUT: Duration = Duration::from_secs(120);
 use crate::store::{now, SourceRow, Store};
 
 const TAG_ALPHABET: [char; 6] = ['🟥', '🟧', '🟨', '🟩', '🟦', '🟪'];
@@ -462,7 +465,16 @@ impl Relay {
     /// 首轮不等，积压立即开始消化。
     pub async fn run_cycle(&mut self, transform: &Transform) -> Result<()> {
         self.fetch_pacer.wait().await;
-        self.ingest().await?;
+        // 卡死的时候 grammers 的 iter_messages 永远不会返回，必须自己设上限
+        match tokio::time::timeout(INGEST_TIMEOUT, self.ingest()).await {
+            Ok(result) => {
+                result?;
+            }
+            Err(_) => anyhow::bail!(
+                "ingest 超过 {}s 没有响应（Telegram 连接可能已经卡死）",
+                INGEST_TIMEOUT.as_secs()
+            ),
+        }
         self.fetch_pacer.mark();
         loop {
             let produced = self.run_window(transform).await?;
