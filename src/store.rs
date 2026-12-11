@@ -371,6 +371,57 @@ mod tests {
         assert_eq!(retry_delay(1000), 1800);
     }
 
+    /// 回归：失败退避期间取不出该行，次数到上限后停在 failed。
+    #[tokio::test]
+    async fn failed_source_backs_off_then_stops() {
+        let path =
+            std::env::temp_dir().join(format!("tg-relay-retry-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+        store.enqueue_source(1, 10, 100).await.unwrap();
+
+        // 第一次失败：退回 new 但未到退避时间，取不出来
+        assert_eq!(
+            store
+                .bump_failed_sources(1, &[10], "boom", 3)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(store.take_new(1, 10).await.unwrap().is_empty());
+
+        // 到点后可以重试
+        sqlx::query("UPDATE sources SET not_before = 0")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(store.take_new(1, 10).await.unwrap().len(), 1);
+
+        // 第 3 次失败达到上限，停在 failed
+        store
+            .bump_failed_sources(1, &[10], "boom", 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .bump_failed_sources(1, &[10], "boom", 3)
+                .await
+                .unwrap(),
+            1
+        );
+        let row: (String, i64) =
+            sqlx::query_as("SELECT state, attempts FROM sources WHERE msg_id = 10")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(row.0, "failed");
+        assert_eq!(row.1, 3);
+        assert!(store.take_new(1, 10).await.unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// 回归：没有待处理源消息时，`MIN(msg_id)` 是 NULL，游标不能被退回到 -1。
     #[tokio::test]
     async fn rewind_ignores_empty_sources() {
