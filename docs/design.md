@@ -110,6 +110,18 @@
 `dry_run = true` 时不解析目标会话、不发送，只把本该发出的内容打到日志
 （`[dry_run] would send: ...`），并把输出标记为已发送，用来观察一段时间的产出。
 
+## 失败重试
+
+转换器用 `ctx.fail(reason)` 声明本窗口失败（例如查号服务不可用）。框架的处理：
+
+- 本窗**没有任何产出**时，不把源消息标成 `done`，而是退回 `new`、`attempts + 1`、
+  `not_before = now + 退避`；退避从 1 分钟起逐次翻倍，封顶 30 分钟
+- `attempts` 达到 `max_attempts`（默认 5）后停在 `failed`，不再重试，`last_error` 留下原因
+- 已经发出部分输出后才报失败的，按 `done` 处理并告警：重复发送比漏发更难收拾
+
+重试与重启相容：`not_before` 存在库里，`take_new` 会跳过未到点的行；
+`rewind_cursor_if_needed` 会把游标退到最小的待处理消息上，所以重启后一样能接着重试。
+
 ## 连接卡死的自愈
 
 Telegram 的 TCP 连接会静默死掉：对端不再回 ACK，内核重传退避到分钟级，而 grammers 的请求

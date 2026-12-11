@@ -13,6 +13,11 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// 失败重试的退避：1 分钟起，逐次翻倍，封顶 30 分钟。
+fn retry_delay(attempts: i64) -> i64 {
+    (60 << (attempts.clamp(1, 10) - 1)).min(30 * 60)
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pub pool: Pool<Sqlite>,
@@ -144,9 +149,11 @@ impl Store {
     pub async fn take_new(&self, chat_id: i64, limit: usize) -> Result<Vec<SourceRow>> {
         let rows = sqlx::query_as::<_, SourceRow>(
             "SELECT chat_id, msg_id, msg_date FROM sources
-             WHERE chat_id = ? AND state = 'new' ORDER BY msg_id LIMIT ?",
+             WHERE chat_id = ? AND state = 'new' AND not_before <= ?
+             ORDER BY msg_id LIMIT ?",
         )
         .bind(chat_id)
+        .bind(now())
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
@@ -170,46 +177,51 @@ impl Store {
         Ok(())
     }
 
-    /// 转换失败：累加次数，超过上限就停在 failed，否则退回 new 重试。
-    /// 目前 `transform` 是同步流，不会抛错；保留给以后的 async 转换。
-    #[allow(dead_code)]
+    /// 转换失败：累加次数，超过上限就停在 failed，否则退回 new 并在退避后重试。
+    /// 返回本次达到上限（终态 failed）的条数。
     pub async fn bump_failed_sources(
         &self,
         chat_id: i64,
         ids: &[i64],
         error: &str,
         max_attempts: u32,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let mut tx = self.pool.begin().await?;
+        let mut terminal = 0u32;
         for id in ids {
             let row: Option<(i64,)> =
                 sqlx::query_as("SELECT attempts FROM sources WHERE chat_id = ? AND msg_id = ?")
                     .bind(chat_id)
                     .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .ok();
+                    .fetch_optional(&mut *tx)
+                    .await?;
             let attempts = row.map(|r| r.0).unwrap_or(0) + 1;
-            let state = if attempts >= max_attempts as i64 {
-                "failed"
+            let failed = attempts >= max_attempts as i64;
+            let state = if failed { "failed" } else { "new" };
+            let not_before = if failed {
+                0
             } else {
-                "new"
+                now() + retry_delay(attempts)
             };
             sqlx::query(
-                "UPDATE sources SET state = ?, attempts = ?, last_error = ?, updated = ?
+                "UPDATE sources SET state = ?, attempts = ?, last_error = ?, not_before = ?, updated = ?
                  WHERE chat_id = ? AND msg_id = ?",
             )
             .bind(state)
             .bind(attempts)
             .bind(error)
+            .bind(not_before)
             .bind(now())
             .bind(chat_id)
             .bind(id)
             .execute(&mut *tx)
             .await?;
+            if failed {
+                terminal += 1;
+            }
         }
         tx.commit().await?;
-        Ok(())
+        Ok(terminal)
     }
 
     /// 启动时把上次异常退出留下的中间状态退回重做。
@@ -349,6 +361,15 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_delay_grows_then_caps() {
+        assert_eq!(retry_delay(1), 60);
+        assert_eq!(retry_delay(2), 120);
+        assert_eq!(retry_delay(5), 960);
+        assert_eq!(retry_delay(6), 1800);
+        assert_eq!(retry_delay(1000), 1800);
+    }
 
     /// 回归：没有待处理源消息时，`MIN(msg_id)` 是 NULL，游标不能被退回到 -1。
     #[tokio::test]

@@ -47,6 +47,7 @@ pub struct Ctx {
     persisted: HashMap<String, String>,
     dirty: Vec<(String, String)>,
     notices: Vec<String>,
+    failure: Option<String>,
 }
 
 impl Ctx {
@@ -56,6 +57,7 @@ impl Ctx {
             persisted,
             dirty: Vec::new(),
             notices: Vec::new(),
+            failure: None,
         }
     }
 
@@ -90,6 +92,17 @@ impl Ctx {
 
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
+    }
+
+    /// 本窗口处理失败：框架不会把源消息标成 done，而是按退避重试（超过
+    /// `max_attempts` 才停在 failed）。示例转换器不调用，所以允许未使用。
+    #[allow(dead_code)]
+    pub fn fail(&mut self, reason: impl Into<String>) {
+        self.failure = Some(reason.into());
+    }
+
+    pub fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
     }
 }
 
@@ -352,6 +365,26 @@ impl Relay {
 
         // 窗口收尾
         self.drain(chat_id).await?;
+        let failure = ctx.take_failure();
+        if let Some(reason) = failure {
+            // 本窗没有任何产出：把源消息退回重试，而不是当作已处理
+            if produced == 0 {
+                let terminal = self
+                    .store
+                    .bump_failed_sources(chat_id, &present_ids, &reason, self.cfg.max_attempts)
+                    .await?;
+                warn!(
+                    "window {window_key}..{} failed, requeued for retry: {reason}（{terminal} 条已达上限）",
+                    ids[ids.len() - 1]
+                );
+                return Ok(0);
+            }
+            // 已经发出内容才报失败：不能再重试，重复发送比漏发更难处理
+            warn!(
+                "window {window_key}..{} produced {produced} output(s) but reported failure, marking done: {reason}",
+                ids[ids.len() - 1]
+            );
+        }
         crate::transform::on_window_committed(&mut ctx, present.len());
         let dirty = ctx.take_dirty();
         if !dirty.is_empty() {
