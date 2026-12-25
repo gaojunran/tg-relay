@@ -106,12 +106,20 @@ impl Ctx {
     }
 }
 
+/// 一个监听源：从哪个会话收消息（`source`），结果发到哪里（`target`，`dry_run` 时可以为空）。
+/// `chat` 是配置里写的原始字符串，用来查该源自己的 `start_from`。
+pub struct Feed {
+    pub chat: String,
+    pub source: PeerRef,
+    pub target: Option<PeerRef>,
+}
+
 pub struct Relay {
     pub client: Client,
     pub store: Store,
     pub cfg: Config,
-    pub source: PeerRef,
-    pub target: Option<PeerRef>,
+    /// 每个源与它的回复目标；游标、源消息、产出都按源会话 id 存在同一张表里
+    pub feeds: Vec<Feed>,
     pub notify: Option<PeerRef>,
     pub send_pacer: Pacer,
     pub fetch_pacer: Pacer,
@@ -140,13 +148,21 @@ async fn find_by_tag(client: &Client, target: PeerRef, tag: &str) -> Result<Opti
 impl Relay {
     pub async fn new(client: Client, cfg: Config) -> Result<Self> {
         let store = Store::open(&cfg.db_path).await?;
-        let source = resolve(&client, &cfg.source_chat).await?;
-        // dry_run 不发送，目标会话允许不存在
-        let target = if cfg.dry_run {
-            None
-        } else {
-            Some(resolve(&client, &cfg.target_chat).await?)
-        };
+        let mut feeds = Vec::new();
+        for (chat, target_chat) in cfg.source_targets()? {
+            let source = resolve(&client, &chat).await?;
+            // dry_run 不发送，目标会话允许不存在
+            let target = if cfg.dry_run || target_chat.trim().is_empty() {
+                None
+            } else {
+                Some(resolve(&client, &target_chat).await?)
+            };
+            feeds.push(Feed {
+                chat,
+                source,
+                target,
+            });
+        }
         let send_pacer = Pacer::new(cfg.send_interval());
         let fetch_pacer = Pacer::new(cfg.fetch_interval());
         let notify = if cfg.notify_chat.trim().is_empty() {
@@ -158,8 +174,7 @@ impl Relay {
             client,
             store,
             cfg,
-            source,
-            target,
+            feeds,
             notify,
             send_pacer,
             fetch_pacer,
@@ -167,17 +182,22 @@ impl Relay {
         })
     }
 
-    fn source_id(&self) -> i64 {
-        peer_id(self.source)
-    }
-
-    /// 按 `start_from` 调整起始游标，**只在启动时调用一次**。
+    /// 按 `start_from` 调整每个源的起始游标，**只在启动时调用一次**。
     ///
     /// 放到 `ingest` 里会在每轮拉取时都往前跳，把处理期间新到的消息甩掉。
     pub async fn align_start_cursor(&self) -> Result<()> {
-        let chat_id = self.source_id();
+        for feed in &self.feeds {
+            self.align_feed_cursor(feed).await?;
+        }
+        Ok(())
+    }
+
+    async fn align_feed_cursor(&self, feed: &Feed) -> Result<()> {
+        let source = feed.source;
+        let chat_id = peer_id(source);
         let last = self.store.cursor(chat_id).await?;
-        let jump = match self.cfg.start_from {
+        let start_from = self.cfg.start_from_for(&feed.chat);
+        let jump = match start_from {
             StartFrom::Oldest => false,
             StartFrom::NewestOnce => last == 0,
             StartFrom::NewestAlways => true,
@@ -194,7 +214,7 @@ impl Relay {
                 // 下一轮 ingest 正好从这一刻之后开始
                 let anchor = self
                     .client
-                    .iter_messages(self.source)
+                    .iter_messages(source)
                     .offset_date(at)
                     .limit(1)
                     .next()
@@ -203,9 +223,11 @@ impl Relay {
                     Some(m) => {
                         let id = m.id() as i64;
                         self.store.set_cursor(chat_id, id).await?;
-                        info!("start_from=Custom({at}), cursor at id={id}");
+                        info!("start_from=Custom({at}) in chat {chat_id}, cursor at id={id}");
                     }
-                    None => info!("start_from=Custom({at}), 会话里没有更早的消息，游标保持 {last}"),
+                    None => info!(
+                        "start_from=Custom({at}), 会话 {chat_id} 里没有更早的消息，游标保持 {last}"
+                    ),
                 }
                 return Ok(());
             }
@@ -213,22 +235,13 @@ impl Relay {
         if !jump {
             return Ok(());
         }
-        let Some(newest) = self
-            .client
-            .iter_messages(self.source)
-            .limit(1)
-            .next()
-            .await?
-        else {
+        let Some(newest) = self.client.iter_messages(source).limit(1).next().await? else {
             return Ok(());
         };
         let newest_id = newest.id() as i64;
         if newest_id > last {
             self.store.set_cursor(chat_id, newest_id).await?;
-            info!(
-                "start_from={:?}, cursor starts at newest id={newest_id}",
-                self.cfg.start_from
-            );
+            info!("start_from={start_from:?} in chat {chat_id}, cursor starts at newest id={newest_id}");
         }
         Ok(())
     }
@@ -238,15 +251,15 @@ impl Relay {
     /// 关键：`offset_id(cursor)` + `reverse()` 让服务端从游标之后正序返回，
     /// 于是积压的旧消息就是「第一批输入」，不会被 `fetch_limit` 把最早的截掉。
     /// 拉完这一批，游标推进到最后一条——下一轮接着往后拉，逐页消化。
-    pub async fn ingest(&self) -> Result<usize> {
-        let chat_id = self.source_id();
+    pub async fn ingest(&self, source: PeerRef) -> Result<usize> {
+        let chat_id = peer_id(source);
         self.store.rewind_cursor_if_needed(chat_id).await?;
         // 起始游标策略在启动时（`align_start_cursor`）已经应用过，这里只看游标。
         let last = self.store.cursor(chat_id).await?;
 
         let mut it = self
             .client
-            .iter_messages(self.source)
+            .iter_messages(source)
             .offset_id(last.max(0) as i32)
             .reverse(true)
             .limit(self.cfg.fetch_limit);
@@ -273,15 +286,15 @@ impl Relay {
         // 即使一条新的都没有，也要把游标推过这一批，免得每轮都重扫
         if max_id > last {
             self.store.set_cursor(chat_id, max_id).await?;
-            info!("ingested {fresh} new msg(s) (scanned {scanned}) up to id={max_id}");
+            info!("ingested {fresh} new msg(s) (scanned {scanned}) up to id={max_id} in chat {chat_id}");
         }
         Ok(fresh)
     }
 
     /// 处理一个窗口：喂输入 → 流式产出并逐条发送。
     /// 返回本窗口产出的条数。
-    pub async fn run_window(&mut self, transform: &Transform) -> Result<usize> {
-        let chat_id = self.source_id();
+    pub async fn run_window(&mut self, source: PeerRef, transform: &Transform) -> Result<usize> {
+        let chat_id = peer_id(source);
         let rows: Vec<SourceRow> = self.store.take_new(chat_id, self.cfg.window_size).await?;
         if rows.is_empty() {
             return Ok(0);
@@ -315,7 +328,7 @@ impl Relay {
             .await?;
 
         let tid: Vec<i32> = ids.iter().map(|i| *i as i32).collect();
-        let msgs = self.client.get_messages_by_id(self.source, &tid).await?;
+        let msgs = self.client.get_messages_by_id(source, &tid).await?;
         let present: Vec<_> = msgs.into_iter().flatten().collect();
         let present_ids: Vec<i64> = present.iter().map(|m| m.id() as i64).collect();
         let gone: Vec<i64> = ids
@@ -424,8 +437,13 @@ impl Relay {
                     continue;
                 }
 
-                let Some(target) = self.target else {
-                    return Err(anyhow!("target_chat 未解析，无法发送"));
+                let Some(target) = self
+                    .feeds
+                    .iter()
+                    .find(|f| peer_id(f.source) == chat_id)
+                    .and_then(|f| f.target)
+                else {
+                    return Err(anyhow!("源 {chat_id} 没有解析到目标会话，无法发送"));
                 };
 
                 if self.cfg.outbound_tag {
@@ -499,27 +517,30 @@ impl Relay {
         }
     }
 
-    /// 一次完整生命周期：拉取 → 逐窗口转换并发送。
+    /// 一次完整生命周期：逐个源拉取 → 逐窗口转换并发送。
     ///
     /// 拉取前经过拉取节拍器，所以两次 `ingest` 之间必然间隔 `fetch_interval`；
-    /// 首轮不等，积压立即开始消化。
+    /// 首轮不等，积压立即开始消化。入口仍在取回 source_id，供 `chat_id` 调用方使用。
     pub async fn run_cycle(&mut self, transform: &Transform) -> Result<()> {
-        self.fetch_pacer.wait().await;
-        // 卡死的时候 grammers 的 iter_messages 永远不会返回，必须自己设上限
-        match tokio::time::timeout(INGEST_TIMEOUT, self.ingest()).await {
-            Ok(result) => {
-                result?;
+        let sources: Vec<PeerRef> = self.feeds.iter().map(|f| f.source).collect();
+        for source in sources {
+            self.fetch_pacer.wait().await;
+            // 卡死的时候 grammers 的 iter_messages 永远不会返回，必须自己设上限
+            match tokio::time::timeout(INGEST_TIMEOUT, self.ingest(source)).await {
+                Ok(result) => {
+                    result?;
+                }
+                Err(_) => anyhow::bail!(
+                    "ingest 超过 {}s 没有响应（Telegram 连接可能已经卡死）",
+                    INGEST_TIMEOUT.as_secs()
+                ),
             }
-            Err(_) => anyhow::bail!(
-                "ingest 超过 {}s 没有响应（Telegram 连接可能已经卡死）",
-                INGEST_TIMEOUT.as_secs()
-            ),
-        }
-        self.fetch_pacer.mark();
-        loop {
-            let produced = self.run_window(transform).await?;
-            if produced == 0 {
-                break;
+            self.fetch_pacer.mark();
+            loop {
+                let produced = self.run_window(source, transform).await?;
+                if produced == 0 {
+                    break;
+                }
             }
         }
         Ok(())

@@ -1,6 +1,7 @@
 //! 配置。既支持 TOML 文件，也支持环境变量覆盖。
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::Duration;
 
 fn default_fetch_interval() -> u64 {
@@ -46,6 +47,14 @@ pub enum StartFrom {
 fn default_start_from() -> StartFrom {
     StartFrom::Oldest
 }
+
+/// 一个监听源：从 `chat` 收消息，结果发到 `target_chat`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceConfig {
+    pub chat: String,
+    pub target_chat: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Telegram 应用凭据（https://my.telegram.org）。环境变量 TG_API_ID / TG_API_HASH 优先；
@@ -55,8 +64,15 @@ pub struct Config {
     #[serde(default)]
     pub api_hash: Option<String>,
 
+    /// 单源写法：源会话与目标会话。配了 `[[sources]]` 时这两个字段可以省略。
+    #[serde(default)]
     pub source_chat: String,
+    #[serde(default)]
     pub target_chat: String,
+
+    /// 多源写法：每个源各自指定回复目标；为空时退回单源的 `source_chat` / `target_chat`
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
 
     #[serde(default = "default_db_path")]
     pub db_path: String,
@@ -95,6 +111,10 @@ pub struct Config {
     #[serde(default = "default_flood_wait_cap")]
     pub flood_wait_cap: u64,
 
+    /// 按源会话（`[[sources]]` 里写的 chat 字符串）覆盖全局 `start_from`；没列到的源用全局值
+    #[serde(default)]
+    pub source_start_from: HashMap<String, StartFrom>,
+
     /// 系统通知（如查号失败）发到哪个会话；空 = 关闭。
     /// 支持 `me`（自己的收藏夹）、`@用户名`、数字 id。
     #[serde(default)]
@@ -125,6 +145,41 @@ impl Config {
     }
     pub fn send_interval(&self) -> Duration {
         Duration::from_secs(self.send_interval)
+    }
+
+    /// 某个源实际使用的起始游标策略
+    pub fn start_from_for(&self, chat: &str) -> StartFrom {
+        self.source_start_from
+            .get(chat.trim())
+            .copied()
+            .unwrap_or(self.start_from)
+    }
+
+    /// 展开成「源会话 → 目标会话」列表：`[[sources]]` 优先，没有就用单源的
+    /// `source_chat` / `target_chat`。
+    pub fn source_targets(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let list: Vec<(String, String)> = if self.sources.is_empty() {
+            vec![(self.source_chat.clone(), self.target_chat.clone())]
+        } else {
+            self.sources
+                .iter()
+                .map(|s| (s.chat.clone(), s.target_chat.clone()))
+                .collect()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (chat, target) in &list {
+            if chat.trim().is_empty() {
+                anyhow::bail!("每个源都要给出 chat（[[sources]] 或 source_chat）");
+            }
+            // dry_run 不发送，目标会话可以留空
+            if !self.dry_run && target.trim().is_empty() {
+                anyhow::bail!("源 {chat} 缺少 target_chat");
+            }
+            if !seen.insert(chat.trim().to_owned()) {
+                anyhow::bail!("源会话 {chat} 出现了多次");
+            }
+        }
+        Ok(list)
     }
 }
 
@@ -173,6 +228,48 @@ mod tests {
     #[test]
     fn dry_run_flag_parses() {
         assert!(parse("dry_run = true").dry_run);
+    }
+
+    #[test]
+    fn sources_table_overrides_the_single_pair() {
+        let cfg: Config = toml::from_str(
+            "[[sources]]\nchat = \"@group\"\ntarget_chat = \"@group\"\n\n[[sources]]\nchat = \"@user\"\ntarget_chat = \"@user\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.source_targets().unwrap(),
+            vec![
+                ("@group".to_string(), "@group".to_string()),
+                ("@user".to_string(), "@user".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_pair_still_works_and_is_validated() {
+        assert_eq!(
+            parse("").source_targets().unwrap(),
+            vec![("@a".to_string(), "@b".to_string())]
+        );
+        let dry: Config = toml::from_str("source_chat = \"@a\"\ndry_run = true\n").unwrap();
+        assert!(dry.source_targets().is_ok());
+        let no_target: Config = toml::from_str("source_chat = \"@a\"\n").unwrap();
+        assert!(no_target.source_targets().is_err());
+        let dup: Config = toml::from_str(
+            "[[sources]]\nchat = \"@a\"\ntarget_chat = \"@a\"\n\n[[sources]]\nchat = \"@a\"\ntarget_chat = \"@b\"\n",
+        )
+        .unwrap();
+        assert!(dup.source_targets().is_err());
+    }
+
+    #[test]
+    fn per_source_start_from_overrides_global() {
+        let cfg: Config = toml::from_str(
+            "start_from = \"custom\"\n[[sources]]\nchat = \"@group\"\ntarget_chat = \"@group\"\n\n[[sources]]\nchat = \"@user\"\ntarget_chat = \"@user\"\n\n[source_start_from]\n\"@user\" = \"newest_once\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.start_from_for("@group"), StartFrom::Custom);
+        assert_eq!(cfg.start_from_for("@user"), StartFrom::NewestOnce);
     }
 
     #[test]

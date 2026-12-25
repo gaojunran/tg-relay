@@ -1,7 +1,8 @@
 # tg-relay
 
-Stream a Telegram group's messages through your own async transform and post the
-result back on a fixed cadence — without duplicating or losing a message.
+Stream a Telegram chat's (group or private) messages through your own async transform and post
+the result back on a fixed cadence — without duplicating or losing a message. `[[sources]]` can
+watch several chats at once, each with its own reply target.
 
 [中文说明](README.zh-CN.md) · [设计文档](docs/design.md)
 
@@ -38,6 +39,19 @@ cargo run --release -- run
 
 The Telegram app credentials come from https://my.telegram.org. Either write `api_id` / `api_hash`
 into `relay.toml`, or leave them out and export `TG_API_ID` / `TG_API_HASH`; the environment wins.
+
+Or watch several chats at once, each replying to its own target (`[[sources]]` overrides the
+single `source_chat` / `target_chat` pair above):
+
+```toml
+[[sources]]
+chat = "@group"
+target_chat = "@group"
+
+[[sources]]
+chat = "@some_user"
+target_chat = "@some_user"
+```
 
 Then edit `src/transform.rs`.
 

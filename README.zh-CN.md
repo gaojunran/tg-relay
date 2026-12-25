@@ -1,7 +1,7 @@
 # tg-relay
 
-把一个 Telegram 群的消息流式交给你的异步转换器，再把结果按固定节拍发出去，
-**不重不漏**。
+把一个 Telegram 会话（群或私聊）的消息流式交给你的异步转换器，再把结果按固定节拍发出去，
+**不重不漏**。也可以在 `[[sources]]` 里同时监听多个会话，每个源指定自己的回复目标。
 
 [English](README.md) · [设计文档](docs/design.md)
 
@@ -36,6 +36,18 @@ cargo run --release -- run
 
 Telegram 应用凭据从 https://my.telegram.org 拿。可以写进 `relay.toml` 的 `api_id` / `api_hash`，
 也可以留空、改用环境变量——环境变量优先。
+
+也可以写成多个源，每个源各自回复到指定会话（`[[sources]]` 优先于上面的单源 `source_chat` / `target_chat`）：
+
+```toml
+[[sources]]
+chat = "@group"
+target_chat = "@group"
+
+[[sources]]
+chat = "@some_user"
+target_chat = "@some_user"
+```
 
 然后改 `src/transform.rs`。
 

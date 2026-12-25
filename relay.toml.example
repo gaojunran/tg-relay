@@ -1,4 +1,15 @@
-# 源会话：贴微信号的群；目标会话：发查号结果的地方
+# 单源写法：源会话、目标会话各一个。
+# 想同时监听多个会话（例如群 + 某人的私聊）时改用 [[sources]]，每个源各自指定回复目标，
+# 配了 [[sources]] 后这两个字段可以省略：
+#
+#   [[sources]]
+#   chat = "@your_source_group"
+#   target_chat = "@your_target_group"
+#
+#   [[sources]]
+#   chat = "@some_user"          # 私聊：对方 @username 或数字 id
+#   target_chat = "@some_user"    # 回复给同一个私聊
+#
 # 支持 @username，也支持纯数字 chat id（数字会从当前账号的对话框列表里查找）
 source_chat = "@your_source_group"
 target_chat = "@your_target_group"
@@ -41,3 +52,9 @@ flood_wait_cap = 300
 # 系统通知（查号失败等）发到哪个会话；空 = 关闭
 # 支持 `me`（自己的收藏夹）、`@用户名`、数字 id
 notify_chat = ""
+
+# 可选：每个源的起始游标策略，键是 [[sources]] 里写的 chat；没写的源用上面的全局
+# start_from。想让某源一上线只处理新消息而不重扫历史时使用，例如：
+# [source_start_from]
+# "@some_user" = "newest_once"
+[source_start_from]
